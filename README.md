@@ -21,7 +21,10 @@ back as a PNG in as few bytes as it can to `/output/<id>/image.png`.
   size (level 4, 32 KiB dictionary context).
 - **Encoding.** The smallest candidates by zlib level 6 are re-encoded at zlib
   level 9, trying both the `DEFAULT` and `FILTERED` strategies (`FILTERED`
-  wins on some rich images).
+  wins on some rich images). On less-compressible images (zlib-9 stream above
+  2.5% of the raw data) a DP optimal-parsing deflate (shortest-path parse,
+  two iterations, dynamic Huffman codes) is also tried and kept only when it
+  beats zlib-9.
 - **Deterministic.** Every decision is a function of the image bytes alone
   (fixed iteration counts, no clock, no randomness), so two runs write
   byte-identical outputs.
@@ -34,8 +37,9 @@ MAKEFUN_INPUT_DIR=<kit>/practice/input MAKEFUN_OUTPUT_DIR=/tmp/out node main.ts
 
 ## Score
 
-Practice set (official scorer, 8/8 exact): **703,048** — above the house
-baseline (~420,400) and within 0.4% of the live #1 entry (705,550).
+Practice set (official scorer, 8/8 exact): **710,103** — above the house
+baseline (~420,400) and above the live #1 entry (705,550). Runs in ~34 s
+(limit 60 s) and is deterministic (two runs write byte-identical outputs).
 
 ## Bounty
 

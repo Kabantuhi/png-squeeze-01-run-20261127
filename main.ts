@@ -1,17 +1,19 @@
-// png-squeeze-01-run-20261127 — lossless PNG squeezer (v1).
+// png-squeeze-01-run-20261127 — lossless PNG squeezer (v3).
 //
 // One program, Node 22, no installs, no network. For each screenshot in
 // /input/<id>/image.png (1280x720 RGBA, stored PNG) it writes the same pixels
 // back as a PNG in as few bytes as it can to /output/<id>/image.png.
 //
-// Method (v1): the same forms the contest's scale compressor screens — palette
+// Method (v3): the same forms the contest's scale compressor screens — palette
 // (count order and luminance order) when the image holds at most 256 colours,
 // grey / grey+alpha / RGB / RGBA otherwise, with a tRNS key when a single fully
 // transparent value can stand in for the alpha channel — each form tried with
 // every filter choice (fixed 0-4, minimum-sum, fewest-pairs, per-row brute
 // force scored by real deflate size), the smallest by zlib level 6 kept, the
 // top 3 re-encoded at zlib level 9 with the best of the DEFAULT / FILTERED
-// strategies (FILTERED wins on some rich images). Deterministic: every decision is a function
+// strategies (FILTERED wins on some rich images). On less-compressible images
+// (zlib-9 stream > 2.5% of the raw data) a DP optimal-parsing deflate is also
+// tried and kept only when it beats zlib-9. Deterministic: every decision is a function
 // of the image bytes alone (fixed iteration counts, no clock, no randomness),
 // so two runs write byte-identical outputs.
 //
@@ -421,12 +423,520 @@ function pngOfForm(width: number, height: number, form: Form, idat: Uint8Array):
   return pngOf(chunks);
 }
 
+// ------------------------------------------- Optimal-parsing DEFLATE ---
+// A DP (shortest-path) optimal-parsing deflate, written from scratch:
+// hash-chain match finder, shortest-path parse costed by Huffman code
+// lengths (two iterations: fixed costs, then dynamic codes), dynamic Huffman
+// codes (heap + length limit 15), dynamic-block writer, zlib wrap.
+// Applied only to images whose zlib-9 stream is a large fraction of the raw
+// data (ratio > 0.025) — on highly compressible images zlib-9 already wins,
+// and the DP only helps where the data is less compressible. The DP output is
+// kept only when it is smaller than zlib-9, so it can never make an image worse.
+// Deterministic: fixed chain limit, fixed candidate lengths, no clock.
+
+const DP_LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const DP_LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const DP_DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+const DP_DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+const DP_CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+function dpLenCode(len: number): number {
+  for (let i = 28; i >= 0; i--) if (len >= DP_LEN_BASE[i]) return i;
+  return 0;
+}
+function dpDistCode(d: number): number {
+  for (let i = 29; i >= 0; i--) if (d >= DP_DIST_BASE[i]) return i;
+  return 0;
+}
+
+const DP_FIXED_LIT_LEN = new Uint8Array(288);
+const DP_FIXED_DIST_LEN = new Uint8Array(30);
+for (let i = 0; i < 288; i++) DP_FIXED_LIT_LEN[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+for (let i = 0; i < 30; i++) DP_FIXED_DIST_LEN[i] = 5;
+
+/** Length-limited Huffman code lengths from frequencies (max length `maxLen`).
+ *  Heap tree, then clamp + exact-change Kraft repair so the code is valid. */
+function dpHuffmanLengths(freq: Uint32Array, maxLen: number): Uint8Array {
+  const n = freq.length;
+  const len = new Uint8Array(n);
+  const syms: number[] = [];
+  for (let i = 0; i < n; i++) if (freq[i] > 0) syms.push(i);
+  if (syms.length === 0) return len;
+  if (syms.length === 1) {
+    len[syms[0]] = 1;
+    return len;
+  }
+  type Node = { f: number; s: number; l: number; r: number };
+  const heap: Node[] = syms.map((s) => ({ f: freq[s], s, l: -1, r: -1 }));
+  const nodes: Node[] = [...heap];
+  const cmp = (a: Node, b: Node) => (a.f - b.f) || (a.s - b.s);
+  const siftDown = (j: number) => {
+    for (;;) {
+      const l = j * 2 + 1;
+      const r = l + 1;
+      let m = j;
+      if (l < heap.length && cmp(heap[l], heap[m]) < 0) m = l;
+      if (r < heap.length && cmp(heap[r], heap[m]) < 0) m = r;
+      if (m === j) break;
+      [heap[j], heap[m]] = [heap[m], heap[j]];
+      j = m;
+    }
+  };
+  const heapify = () => {
+    for (let i = (heap.length >> 1) - 1; i >= 0; i--) siftDown(i);
+  };
+  const pop = (): Node => {
+    const top = heap[0];
+    const last = heap.pop() as Node;
+    if (heap.length > 0) {
+      heap[0] = last;
+      siftDown(0);
+    }
+    return top;
+  };
+  const push = (nd: Node) => {
+    heap.push(nd);
+    let j = heap.length - 1;
+    while (j > 0) {
+      const p = (j - 1) >> 1;
+      if (cmp(heap[j], heap[p]) >= 0) break;
+      [heap[j], heap[p]] = [heap[p], heap[j]];
+      j = p;
+    }
+  };
+  heapify();
+  while (heap.length > 1) {
+    const a = pop();
+    const b = pop();
+    const parent: Node = { f: a.f + b.f, s: -1, l: nodes.indexOf(a), r: nodes.indexOf(b) };
+    nodes.push(parent);
+    push(parent);
+  }
+  const root = nodes.length - 1;
+  const depths = new Uint8Array(n);
+  const stack: [number, number][] = [[root, 0]];
+  while (stack.length > 0) {
+    const [idx, d] = stack.pop() as [number, number];
+    const nd = nodes[idx];
+    if (nd.s >= 0) depths[nd.s] = d;
+    else {
+      stack.push([nd.l, d + 1]);
+      stack.push([nd.r, d + 1]);
+    }
+  }
+  let maxDepth = 0;
+  for (let i = 0; i < n; i++) {
+    if (depths[i] > 0) {
+      len[i] = Math.min(depths[i], maxLen);
+      if (depths[i] > maxDepth) maxDepth = depths[i];
+    }
+  }
+  if (maxDepth <= maxLen) return len;
+  let S = 0;
+  for (let i = 0; i < n; i++) if (len[i] > 0) S += 1 << (maxLen - len[i]);
+  const target = 1 << maxLen;
+  let excess = S - target;
+  while (excess > 0) {
+    let best = -1;
+    let bestChunk = 0;
+    for (let i = 0; i < n; i++) {
+      if (len[i] === 0 || len[i] >= maxLen) continue;
+      const chunk = 1 << (maxLen - len[i] - 1);
+      if (chunk <= excess && (chunk > bestChunk || (chunk === bestChunk && freq[i] < freq[best]))) {
+        bestChunk = chunk;
+        best = i;
+      }
+    }
+    if (best === -1) break;
+    len[best]++;
+    excess -= bestChunk;
+  }
+  if (excess > 0) {
+    let inc = -1;
+    for (let i = 0; i < n; i++) {
+      if (len[i] > 0 && len[i] < maxLen && (inc === -1 || len[i] > len[inc] || (len[i] === len[inc] && freq[i] < freq[inc]))) inc = i;
+    }
+    if (inc !== -1) {
+      const C = 1 << (maxLen - len[inc] - 1);
+      len[inc]++;
+      let need = C - excess;
+      while (need > 0) {
+        let dec = -1;
+        let decAdd = 0;
+        for (let i = 0; i < n; i++) {
+          if (len[i] <= 0) continue;
+          const add = 1 << (maxLen - len[i]);
+          if (add <= need && (add > decAdd || (add === decAdd && freq[i] > freq[dec]))) {
+            decAdd = add;
+            dec = i;
+          }
+        }
+        if (dec === -1) break;
+        len[dec]--;
+        need -= decAdd;
+      }
+    }
+  }
+  return len;
+}
+
+/** Canonical Huffman codes from lengths. */
+function dpHuffmanCodes(lengths: Uint8Array): Uint32Array {
+  const n = lengths.length;
+  const maxLen = Math.max(0, ...lengths);
+  const blCount = new Uint32Array(maxLen + 1);
+  for (let i = 0; i < n; i++) blCount[lengths[i]]++;
+  blCount[0] = 0;
+  const nextCode = new Uint32Array(maxLen + 1);
+  let code = 0;
+  for (let bits = 1; bits <= maxLen; bits++) {
+    code = (code + blCount[bits - 1]) << 1;
+    nextCode[bits] = code;
+  }
+  const codes = new Uint32Array(n);
+  for (let i = 0; i < n; i++) {
+    const l = lengths[i];
+    if (l > 0) codes[i] = nextCode[l]++;
+  }
+  return codes;
+}
+
+class DPBitWriter {
+  bytes: number[] = [];
+  bitBuf = 0;
+  bitCnt = 0;
+  write(code: number, len: number): void {
+    this.bitBuf |= code << this.bitCnt;
+    this.bitCnt += len;
+    while (this.bitCnt >= 8) {
+      this.bytes.push(this.bitBuf & 0xff);
+      this.bitBuf >>>= 8;
+      this.bitCnt -= 8;
+    }
+  }
+  writeCode(code: number, len: number): void {
+    let rev = 0;
+    for (let i = 0; i < len; i++) rev = (rev << 1) | ((code >>> i) & 1);
+    this.write(rev, len);
+  }
+  flush(): Uint8Array {
+    if (this.bitCnt > 0) this.bytes.push(this.bitBuf & 0xff);
+    this.bitBuf = 0;
+    this.bitCnt = 0;
+    return Uint8Array.from(this.bytes);
+  }
+}
+
+const DP_HASH_BITS = 15;
+const DP_HASH_SIZE = 1 << DP_HASH_BITS;
+const DP_CHAIN = 32;
+const DP_MAX_DIST = 32768;
+const DP_MIN_MATCH = 3;
+const DP_MAX_MATCH = 258;
+
+function dpHash3(d: Uint8Array, p: number): number {
+  return ((((d[p] << 5) ^ d[p + 1]) << 5) ^ d[p + 2]) & (DP_HASH_SIZE - 1);
+}
+
+function dpMatchLen(d: Uint8Array, u32: Uint32Array, pos: number, cand: number, maxL: number): number {
+  const pEnd = pos + maxL;
+  if ((pos & 3) === (cand & 3)) {
+    let p = pos;
+    let c = cand;
+    while (p < pEnd && (p & 3) !== 0) {
+      if (d[c] !== d[p]) return p - pos;
+      p++;
+      c++;
+    }
+    while (p + 4 <= pEnd && u32[p >>> 2] === u32[c >>> 2]) {
+      p += 4;
+      c += 4;
+    }
+    while (p < pEnd && d[c] === d[p]) {
+      p++;
+      c++;
+    }
+    return p - pos;
+  }
+  let p = pos;
+  let c = cand;
+  while (p < pEnd && d[c] === d[p]) {
+    p++;
+    c++;
+  }
+  return p - pos;
+}
+
+function dpLongestMatch(
+  d: Uint8Array,
+  u32: Uint32Array,
+  head: Int32Array,
+  prev: Int32Array,
+  start: number,
+  pos: number,
+  end: number,
+): [number, number] {
+  if (pos + DP_MIN_MATCH > end) return [0, 0];
+  const maxL = Math.min(DP_MAX_MATCH, end - pos);
+  let bestLen = 2;
+  let bestDist = 0;
+  let candRel = head[dpHash3(d, pos)];
+  let tried = 0;
+  while (candRel >= 0 && tried < DP_CHAIN) {
+    const cand = start + candRel;
+    const dist = pos - cand;
+    if (dist > DP_MAX_DIST || dist <= 0) break;
+    if (d[cand] === d[pos] && (bestLen < DP_MIN_MATCH || d[cand + bestLen] === d[pos + bestLen])) {
+      const l = dpMatchLen(d, u32, pos, cand, maxL);
+      if (l > bestLen) {
+        bestLen = l;
+        bestDist = dist;
+        if (l >= DP_MAX_MATCH) break;
+      }
+    }
+    candRel = prev[candRel];
+    tried++;
+  }
+  if (bestLen < DP_MIN_MATCH) return [0, 0];
+  return [bestLen, bestDist];
+}
+
+type DPToken = { lit: number } | { len: number; dist: number };
+
+/** DP optimal parse of one block, costed by (litLen, distLen). */
+function dpParseBlock(
+  d: Uint8Array,
+  u32: Uint32Array,
+  start: number,
+  end: number,
+  litLen: Uint8Array,
+  distLen: Uint8Array,
+): DPToken[] {
+  const n = end - start;
+  const head = new Int32Array(DP_HASH_SIZE).fill(-1);
+  const prev = new Int32Array(n).fill(-1);
+  const lenCost = new Float64Array(259);
+  for (let L = 3; L <= 258; L++) {
+    const lc = dpLenCode(L);
+    lenCost[L] = litLen[257 + lc] + DP_LEN_EXTRA[lc];
+  }
+  const distCost = new Float64Array(DP_MAX_DIST + 1);
+  for (let dd = 1; dd <= DP_MAX_DIST; dd++) {
+    const dc = dpDistCode(dd);
+    distCost[dd] = distLen[dc] + DP_DIST_EXTRA[dc];
+  }
+  const INF = 1e18;
+  const cost = new Float64Array(n + 1).fill(INF);
+  const back = new Int32Array(n + 1).fill(-1);
+  const backLen = new Int32Array(n + 1).fill(0);
+  const backDist = new Int32Array(n + 1).fill(0);
+  cost[0] = 0;
+  const insert = (p: number) => {
+    if (p + DP_MIN_MATCH > end) return;
+    const h = dpHash3(d, p);
+    prev[p - start] = head[h];
+    head[h] = p - start;
+  };
+  for (let i = 0; i < n; i++) {
+    if (cost[i] === INF) continue;
+    const pos = start + i;
+    const lc = cost[i] + litLen[d[pos]];
+    if (lc < cost[i + 1]) {
+      cost[i + 1] = lc;
+      back[i + 1] = i;
+      backLen[i + 1] = 0;
+    }
+    const [M, D] = dpLongestMatch(d, u32, head, prev, start, pos, end);
+    if (M >= DP_MIN_MATCH) {
+      const cands: number[] = [M];
+      for (let c = 28; c >= 0; c--) {
+        const base = DP_LEN_BASE[c];
+        if (base > M) continue;
+        const top = c === 28 ? 258 : DP_LEN_BASE[c + 1] - 1;
+        const L = Math.min(M, top);
+        if (L >= 3 && L !== M) cands.push(L);
+        if (cands.length >= 10) break;
+      }
+      const dc = distCost[D];
+      for (const L of cands) {
+        const nc = cost[i] + lenCost[L] + dc;
+        if (nc < cost[i + L]) {
+          cost[i + L] = nc;
+          back[i + L] = i;
+          backLen[i + L] = L;
+          backDist[i + L] = D;
+        }
+      }
+    }
+    insert(pos);
+  }
+  const tokens: DPToken[] = [];
+  let i = n;
+  while (i > 0) {
+    const p = back[i];
+    if (backLen[i] === 0) tokens.push({ lit: d[start + p] });
+    else tokens.push({ len: backLen[i], dist: backDist[i] });
+    i = p;
+  }
+  tokens.reverse();
+  tokens.push({ lit: 256 });
+  return tokens;
+}
+
+function dpEncodeBlock(bw: DPBitWriter, tokens: DPToken[], isLast: boolean): void {
+  const litFreq = new Uint32Array(288);
+  const distFreq = new Uint32Array(30);
+  for (const t of tokens) {
+    if ('lit' in t) litFreq[t.lit]++;
+    else {
+      litFreq[257 + dpLenCode(t.len)]++;
+      distFreq[dpDistCode(t.dist)]++;
+    }
+  }
+  const litLen = dpHuffmanLengths(litFreq, 15);
+  const distLen = dpHuffmanLengths(distFreq, 15);
+  const litCode = dpHuffmanCodes(litLen);
+  const distCodeArr = dpHuffmanCodes(distLen);
+  let hlit = 286;
+  while (hlit > 257 && litLen[hlit - 1] === 0) hlit--;
+  let hdist = 30;
+  while (hdist > 1 && distLen[hdist - 1] === 0) hdist--;
+  const seq: number[] = [];
+  for (let i = 0; i < hlit; i++) seq.push(litLen[i]);
+  for (let i = 0; i < hdist; i++) seq.push(distLen[i]);
+  const clItems: [number, number][] = [];
+  {
+    let i = 0;
+    while (i < seq.length) {
+      const v = seq[i];
+      if (v === 0) {
+        let run = 0;
+        while (i + run < seq.length && seq[i + run] === 0) run++;
+        let left = run;
+        while (left >= 11) {
+          const take = Math.min(left, 138);
+          clItems.push([18, take - 11]);
+          left -= take;
+        }
+        if (left >= 3) {
+          clItems.push([17, left - 3]);
+          left = 0;
+        }
+        while (left > 0) {
+          clItems.push([0, 0]);
+          left--;
+        }
+        i += run;
+      } else {
+        let run = 0;
+        while (i + run < seq.length && seq[i + run] === v) run++;
+        clItems.push([v, 0]);
+        let left = run - 1;
+        while (left >= 3) {
+          const take = Math.min(left, 6);
+          clItems.push([16, take - 3]);
+          left -= take;
+        }
+        while (left > 0) {
+          clItems.push([v, 0]);
+          left--;
+        }
+        i += run;
+      }
+    }
+  }
+  const clFreq = new Uint32Array(19);
+  for (const [s] of clItems) clFreq[s]++;
+  const clLen = dpHuffmanLengths(clFreq, 7);
+  const clCode = dpHuffmanCodes(clLen);
+  let hclen = 19;
+  while (hclen > 4 && clLen[DP_CL_ORDER[hclen - 1]] === 0) hclen--;
+  bw.write(isLast ? 1 : 0, 1);
+  bw.write(2, 2);
+  bw.write(hlit - 257, 5);
+  bw.write(hdist - 1, 5);
+  bw.write(hclen - 4, 4);
+  for (let i = 0; i < hclen; i++) bw.write(clLen[DP_CL_ORDER[i]], 3);
+  for (const [s, extra] of clItems) {
+    bw.writeCode(clCode[s], clLen[s]);
+    if (s === 16) bw.write(extra, 2);
+    else if (s === 17) bw.write(extra, 3);
+    else if (s === 18) bw.write(extra, 7);
+  }
+  for (const t of tokens) {
+    if ('lit' in t) {
+      bw.writeCode(litCode[t.lit], litLen[t.lit]);
+    } else {
+      const lc = dpLenCode(t.len);
+      const sym = 257 + lc;
+      bw.writeCode(litCode[sym], litLen[sym]);
+      const le = DP_LEN_EXTRA[lc];
+      if (le > 0) bw.write(t.len - DP_LEN_BASE[lc], le);
+      const dc = dpDistCode(t.dist);
+      bw.writeCode(distCodeArr[dc], distLen[dc]);
+      const de = DP_DIST_EXTRA[dc];
+      if (de > 0) bw.write(t.dist - DP_DIST_BASE[dc], de);
+    }
+  }
+}
+
+function dpAdler32(d: Uint8Array): number {
+  let a = 1;
+  let b = 0;
+  for (let i = 0; i < d.length; i++) {
+    a = (a + d[i]) % 65521;
+    b = (b + a) % 65521;
+  }
+  return ((b << 16) | a) >>> 0;
+}
+
+/** DP optimal-parsing deflate, zlib-wrapped. Two iterations: fixed costs, then dynamic codes. */
+function deflateDP(data: Uint8Array): Uint8Array {
+  const paddedLen = (data.length + 3) & ~3;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(data);
+  const u32 = new Uint32Array(buf.buffer);
+  const bw = new DPBitWriter();
+  const BLOCK = 262144;
+  for (let start = 0; start < data.length; start += BLOCK) {
+    const end = Math.min(start + BLOCK, data.length);
+    let tokens = dpParseBlock(buf, u32, start, end, DP_FIXED_LIT_LEN, DP_FIXED_DIST_LEN);
+    const litFreq = new Uint32Array(288);
+    const distFreq = new Uint32Array(30);
+    for (const t of tokens) {
+      if ('lit' in t) litFreq[t.lit]++;
+      else {
+        litFreq[257 + dpLenCode(t.len)]++;
+        distFreq[dpDistCode(t.dist)]++;
+      }
+    }
+    const litLen2 = dpHuffmanLengths(litFreq, 15);
+    const distLen2 = dpHuffmanLengths(distFreq, 15);
+    tokens = dpParseBlock(buf, u32, start, end, litLen2, distLen2);
+    dpEncodeBlock(bw, tokens, end === data.length);
+  }
+  const body = bw.flush();
+  const out = new Uint8Array(2 + body.length + 4);
+  out[0] = 0x78;
+  out[1] = 0xda;
+  out.set(body, 2);
+  const ad = dpAdler32(data);
+  out[2 + body.length] = (ad >>> 24) & 0xff;
+  out[3 + body.length] = (ad >>> 16) & 0xff;
+  out[4 + body.length] = (ad >>> 8) & 0xff;
+  out[5 + body.length] = ad & 0xff;
+  return out;
+}
+
 // ------------------------------------------------------------------ Main ---
 
 const SCREEN = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
 const FINAL_STRATEGIES = [constants.Z_DEFAULT_STRATEGY, constants.Z_FILTERED];
 
-/** The smallest PNG of one RGBA image: screen every form/filter at level 6, re-encode the top 3 at level 9 with the best zlib strategy. */
+/** The smallest PNG of one RGBA image: screen every form/filter at level 6,
+ *  re-encode the top 3 at level 9 with the best zlib strategy, then try the
+ *  DP optimal-parsing deflate on less-compressible images (ratio > 0.025)
+ *  and keep it only when it beats zlib-9. */
 function encodeImage(rgba: Uint8Array, width: number, height: number): Uint8Array {
   type Cand = { form: Form; raw: Uint8Array; bytes: number };
   const cands: Cand[] = [];
@@ -438,17 +948,23 @@ function encodeImage(rgba: Uint8Array, width: number, height: number): Uint8Arra
     }
   }
   cands.sort((a, b) => a.bytes - b.bytes);
-  let best: { form: Form; png: Uint8Array; bytes: number } | null = null;
+  let best: { form: Form; raw: Uint8Array; z9: Uint8Array; bytes: number } | null = null;
   for (const cand of cands.slice(0, 3)) {
     for (const strategy of FINAL_STRATEGIES) {
       const z9 = deflateSync(cand.raw, { level: 9, memLevel: 9, strategy });
       const bytes = z9.length + chunkBytes(cand.form);
       if (best === null || bytes < best.bytes) {
-        best = { form: cand.form, png: pngOfForm(width, height, cand.form, new Uint8Array(z9)), bytes };
+        best = { form: cand.form, raw: cand.raw, z9: new Uint8Array(z9), bytes };
       }
     }
   }
-  return (best as { png: Uint8Array }).png;
+  const b = best as { form: Form; raw: Uint8Array; z9: Uint8Array; bytes: number };
+  let idat: Uint8Array = b.z9;
+  if (b.z9.length / b.raw.length > 0.025) {
+    const dp = deflateDP(b.raw);
+    if (dp.length < idat.length) idat = dp;
+  }
+  return pngOfForm(width, height, b.form, idat);
 }
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
